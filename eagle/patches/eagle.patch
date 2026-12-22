@@ -1,0 +1,260 @@
+diff --git a/eagle/model/cnets.py b/eagle/model/cnets.py
+index a8e13ca..7bceaaf 100644
+--- a/eagle/model/cnets.py
++++ b/eagle/model/cnets.py
+@@ -26,6 +26,10 @@ from typing import List, Optional, Tuple, Union
+ import torch.nn.functional as F
+ import torch.utils.checkpoint
+ from torch import nn
++try:
++    from .dice import dice_logp
++except ImportError:
++    from dice import dice_logp
+ 
+ from transformers.activations import ACT2FN
+ from huggingface_hub import hf_hub_download
+@@ -675,6 +679,10 @@ class Model(nn.Module):
+         top_k = self.top_k
+ 
+         sample_token = input_ids[:, -1]
++        # DICE: output position of the tree root (only used when a DICE scale is attached to this head)
++        dice = getattr(self, "dice", None)
++        if dice is not None:
++            root_pos = input_ids.shape[1] - 1 - self.dice_input_len
+ 
+         scores_list = []
+         parents_list = []
+@@ -699,7 +707,10 @@ class Model(nn.Module):
+         # last_headout = head(last_hidden)
+         last_headout = self.lm_head(self.norm(last_hidden))
+ 
+-        last_p = self.logsoftmax(last_headout)
++        if dice is not None:  # DICE: children of the root = output position root_pos + 1
++            last_p = dice_logp(self, last_headout, root_pos + 1)
++        else:
++            last_p = self.logsoftmax(last_headout)
+         top = torch.topk(last_p, top_k, dim=-1)
+         topk_index, topk_p = top.indices, top.values
+         scores = topk_p[0]
+@@ -732,7 +743,10 @@ class Model(nn.Module):
+             parents_list.append(parents)
+ 
+             last_headout = self.lm_head(self.norm(out_hidden[0]))
+-            last_p = self.logsoftmax(last_headout)
++            if dice is not None:  # DICE: children at this level = output position root_pos + 2 + i
++                last_p = dice_logp(self, last_headout, root_pos + 2 + i)
++            else:
++                last_p = self.logsoftmax(last_headout)
+ 
+             top = torch.topk(last_p, top_k, dim=-1)
+             topk_index, topk_p = top.indices, top.values
+diff --git a/eagle/model/cnets1.py b/eagle/model/cnets1.py
+index 25cad25..0deb8d2 100644
+--- a/eagle/model/cnets1.py
++++ b/eagle/model/cnets1.py
+@@ -26,6 +26,10 @@ from typing import List, Optional, Tuple, Union
+ import torch.nn.functional as F
+ import torch.utils.checkpoint
+ from torch import nn
++try:
++    from .dice import dice_logp
++except ImportError:
++    from dice import dice_logp
+ 
+ from transformers.activations import ACT2FN
+ from huggingface_hub import hf_hub_download
+@@ -678,6 +682,10 @@ class Model(nn.Module):
+         top_k = self.top_k
+ 
+         sample_token = input_ids[:, -1]
++        # DICE: output position of the tree root (only used when a DICE scale is attached to this head)
++        dice = getattr(self, "dice", None)
++        if dice is not None:
++            root_pos = input_ids.shape[1] - 1 - self.dice_input_len
+ 
+         scores_list = []
+         parents_list = []
+@@ -701,7 +709,10 @@ class Model(nn.Module):
+ 
+         last_headout = head(last_hidden)
+ 
+-        last_p = self.logsoftmax(last_headout)
++        if dice is not None:  # DICE: children of the root = output position root_pos + 1
++            last_p = dice_logp(self, last_headout, root_pos + 1)
++        else:
++            last_p = self.logsoftmax(last_headout)
+         top = torch.topk(last_p, top_k, dim=-1)
+         topk_index, topk_p = top.indices, top.values
+         scores = topk_p[0]
+@@ -730,7 +741,10 @@ class Model(nn.Module):
+             parents_list.append(parents)
+ 
+             last_headout = head(out_hidden[0])
+-            last_p = self.logsoftmax(last_headout)
++            if dice is not None:  # DICE: children at this level = output position root_pos + 2 + i
++                last_p = dice_logp(self, last_headout, root_pos + 2 + i)
++            else:
++                last_p = self.logsoftmax(last_headout)
+ 
+             top = torch.topk(last_p, top_k, dim=-1)
+             topk_index, topk_p = top.indices, top.values
+diff --git a/eagle/model/ea_model.py b/eagle/model/ea_model.py
+index 7320923..a3fa53b 100644
+--- a/eagle/model/ea_model.py
++++ b/eagle/model/ea_model.py
+@@ -556,4 +556,131 @@ class EaModel(nn.Module):
+             if new_token > max_new_tokens:
+                 break
+             if input_ids.shape[1] > max_length:
+-                break
+\ No newline at end of file
++                break
++    # ------------------------------------------------------------------ DICE: Gumbel-max coupled decoding
++    def _reset_kv_for_generate(self, max_length):
++        self.ea_layer.reset_kv()
++        if hasattr(self, "past_key_values"):
++            self.current_length_data.zero_()
++        else:
++            (self.past_key_values, self.past_key_values_data,
++             self.current_length_data) = initialize_past_key_values(self.base_model, max_length=max_length)
++        return self.past_key_values, self.past_key_values_data, self.current_length_data
++
++    @torch.no_grad()
++    def eagenerate_gumbel(
++            self,
++            input_ids,
++            draws,
++            temperature=1.0,
++            top_p=0.0,
++            top_k=0.0,
++            max_new_tokens=512,
++            max_length=2048,
++            log=False,
++            is_llama3=False,
++            dice=None,
++    ):
++        """EAGLE tree decoding with Gumbel-max verification on the pre-drawn `draws` (dice.GumbelDraws): the output
++        equals naivegenerate_gumbel with the same draws.  dice=None -> EAGLE's own draft tree; dice=dice.DiceScale
++        -> the same tree procedure with the DICE score of the draws.  Same loop / stopping rules as eagenerate."""
++        from .dice import attach_dice, evaluate_posterior_gumbel, gumbel_argmax
++        assert temperature > 1e-5, "Gumbel-max decoding needs T > 0 (T = 0 is plain greedy)"
++        if is_llama3:
++            stop_token_id = self.tokenizer.convert_tokens_to_ids("<|eot_id|>")
++        logits_processor = prepare_logits_processor(temperature=temperature, top_p=top_p, top_k=top_k)
++        padding = (torch.zeros(1, 1, dtype=torch.long) - 1).to(input_ids.device)
++        input_ids = input_ids.clone()
++        past_key_values, past_key_values_data, current_length_data = self._reset_kv_for_generate(max_length)
++        input_len = input_ids.shape[1]
++        reset_tree_mode(self)
++        attach_dice(self.ea_layer, dice, draws, input_len)
++        try:
++            # prefill: output position 0 is the Gumbel-max sample of the target's last-position logits
++            outputs, orig, hidden_states = self(input_ids, past_key_values=past_key_values, output_orig=True)
++            token = gumbel_argmax(orig[0, -1], draws.rows_from(0, 1)[0], logits_processor)[None, None]
++            if self.use_eagle3:
++                ea_device = self.ea_layer.lm_head.weight.device
++                if outputs["hidden_states"][0].device != ea_device:
++                    outputs["hidden_states"] = [x.to(ea_device) for x in outputs["hidden_states"]]
++                hidden_states = torch.cat(outputs["hidden_states"], dim=-1)
++            draft_tokens, retrieve_indices, tree_mask, tree_position_ids = self.ea_layer.topK_genrate(
++                hidden_states, torch.cat((input_ids, token.to(input_ids.device)), dim=1), self.base_model.lm_head, None)
++            new_token = 0
++            max_length = max_length - self.ea_layer.total_tokens - 10
++            vocab = orig.shape[-1]
++            for idx in range(max_length):
++                self.base_model.model.tree_mask = tree_mask
++                draft_tokens = draft_tokens.to(input_ids.device)
++                logits, hidden_state_new, outputs = tree_decoding(
++                    self, draft_tokens, past_key_values, tree_position_ids, input_ids, retrieve_indices)
++                draft_tokens = torch.cat((draft_tokens, padding), dim=1)
++                candidates = draft_tokens[0, retrieve_indices]
++                root_pos = input_ids.shape[1] - input_len          # output position of the tree root
++                best_candidate, accept_length, bonus = evaluate_posterior_gumbel(
++                    logits, candidates, draws, root_pos, logits_processor)
++                onehot = torch.zeros(vocab, device=logits.device, dtype=torch.float32)
++                onehot[bonus] = 1.0                                   # update_inference_inputs takes argmax
++                input_ids, draft_tokens, retrieve_indices, tree_mask, tree_position_ids, new_token, hidden_state, sample_token = update_inference_inputs(
++                    input_ids, candidates, best_candidate, accept_length, retrieve_indices, None, new_token,
++                    past_key_values_data, current_length_data, self, hidden_state_new, onehot)
++                if is_llama3:
++                    if stop_token_id in input_ids[0, input_len:].tolist():
++                        break
++                if self.tokenizer.eos_token_id in input_ids[0, input_len:].tolist():
++                    break
++                if new_token > max_new_tokens:
++                    break
++                if input_ids.shape[1] > max_length:
++                    break
++        finally:
++            attach_dice(self.ea_layer, None, None, 0)
++        if not log:
++            return input_ids
++        return input_ids, new_token, idx
++
++    @torch.no_grad()
++    def naivegenerate_gumbel(
++            self,
++            input_ids,
++            draws,
++            temperature=1.0,
++            top_p=0.0,
++            top_k=0.0,
++            max_new_tokens=512,
++            max_length=2048,
++            log=False,
++            is_llama3=False,
++    ):
++        """Autoregressive Gumbel-max sampling, y_j = argmax(processed_logits_j + g_j): the reference that
++        eagenerate_gumbel reproduces.  Same loop / stopping rules as naivegenerate."""
++        from .dice import processed_logits
++        assert temperature > 1e-5
++        if is_llama3:
++            stop_token_id = self.tokenizer.convert_tokens_to_ids("<|eot_id|>")
++        logits_processor = prepare_logits_processor(temperature=temperature, top_p=top_p, top_k=top_k)
++        input_ids = input_ids.clone()
++        past_key_values, past_key_values_data, current_length_data = self._reset_kv_for_generate(max_length)
++        input_len = input_ids.shape[1]
++        reset_tree_mode(self)
++        outputs = self.base_model(input_ids, past_key_values=past_key_values, use_cache=True)
++        new_token = 0
++        max_length = max_length - self.ea_layer.total_tokens - 10
++        for idx in range(max_length):
++            s = processed_logits(outputs.logits[0, -1], logits_processor) + draws.rows_from(new_token, 1)[0]
++            input_id = torch.argmax(s, dim=-1)[None, None]
++            outputs = self.base_model(input_id, use_cache=True, past_key_values=past_key_values)
++            input_ids = torch.cat([input_ids, input_id], dim=-1)
++            new_token += 1
++            if is_llama3:
++                if stop_token_id in input_ids[0, input_len:].tolist():
++                    break
++            if self.tokenizer.eos_token_id in input_ids[0, input_len:].tolist():
++                break
++            if new_token > max_new_tokens:
++                break
++            if input_ids.shape[1] > max_length:
++                break
++        if not log:
++            return input_ids
++        return input_ids, new_token, idx
+diff --git a/eagle/model/kv_cache.py b/eagle/model/kv_cache.py
+index 47a6c95..ad75bae 100644
+--- a/eagle/model/kv_cache.py
++++ b/eagle/model/kv_cache.py
+@@ -105,7 +105,7 @@ def initialize_past_key_values(model,max_length=2200):
+                 batch_size,
+                 config.num_key_value_heads,
+                 max_length,
+-                getattr(config, "head_dim", config.hidden_size // config.num_attention_heads),
++                getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads,  # Mixtral: head_dim is None
+                 device=startdevice,
+                 dtype=model.dtype,
+             )
+@@ -118,7 +118,7 @@ def initialize_past_key_values(model,max_length=2200):
+         batch_size,
+         config.num_key_value_heads,
+         max_length,
+-        getattr(config, "head_dim", config.hidden_size // config.num_attention_heads),
++        getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads,  # Mixtral: head_dim is None
+         device=startdevice,
+         dtype=model.dtype,
+     )

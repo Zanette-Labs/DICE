@@ -1,0 +1,123 @@
+diff --git a/opt_classic/modeling_llama_kv.py b/opt_classic/modeling_llama_kv.py
+index 97e7615..d0c0c3b 100644
+--- a/opt_classic/modeling_llama_kv.py
++++ b/opt_classic/modeling_llama_kv.py
+@@ -28,6 +28,19 @@ from transformers.utils import (
+ )
+ from transformers import LlamaConfig
+ 
++# Accept the "llama3" rope_scaling of Llama-3.1 configs (Llama3RotaryEmbedding below).
++_orig_rope_validation = LlamaConfig._rope_scaling_validation
++
++
++def _rope_scaling_validation(self):
++    rs = self.rope_scaling
++    if isinstance(rs, dict) and rs.get("rope_type", rs.get("type")) == "llama3":
++        return
++    return _orig_rope_validation(self)
++
++
++LlamaConfig._rope_scaling_validation = _rope_scaling_validation
++
+ logger = logging.get_logger(__name__)
+ 
+ _CONFIG_FOR_DOC = "LlamaConfig"
+@@ -206,6 +219,28 @@ class LlamaRotaryEmbedding(nn.Module):
+         )
+ 
+ 
++class Llama3RotaryEmbedding(LlamaRotaryEmbedding):
++    """Llama-3.1 rope ("llama3" scaling): inverse frequencies rescaled as in transformers'
++    _compute_llama3_parameters, cos/sin cache built as in LlamaRotaryEmbedding."""
++
++    def __init__(self, dim, max_position_embeddings=2048, base=500000, device=None, rope_scaling=None):
++        super().__init__(dim, max_position_embeddings, base, device)
++        factor = rope_scaling["factor"]
++        low, high = rope_scaling["low_freq_factor"], rope_scaling["high_freq_factor"]
++        old_ctx = rope_scaling["original_max_position_embeddings"]
++        inv_freq = self.inv_freq
++        low_wl, high_wl = old_ctx / low, old_ctx / high
++        wavelen = 2 * math.pi / inv_freq
++        inv_l = torch.where(wavelen > low_wl, inv_freq / factor, inv_freq)
++        smooth = (old_ctx / wavelen - low) / (high - low)
++        smoothed = (1 - smooth) * inv_l / factor + smooth * inv_l
++        is_medium = ~(wavelen < high_wl) * ~(wavelen > low_wl)
++        inv_l = torch.where(is_medium, smoothed, inv_l)
++        self.register_buffer("inv_freq", inv_l)
++        self._set_cos_sin_cache(seq_len=max_position_embeddings, device=self.inv_freq.device,
++                                dtype=torch.get_default_dtype())
++
++
+ class LlamaLinearScalingRotaryEmbedding(LlamaRotaryEmbedding):
+     """
+     LlamaRotaryEmbedding extended with linear scaling.
+@@ -478,14 +513,16 @@ class LlamaAttention(nn.Module):
+                 f"hidden_size must be divisible by num_heads (got `hidden_size`: {self.hidden_size}"
+                 f" and `num_heads`: {self.num_heads})."
+             )
++        # Qwen2 checkpoints (their config carries use_sliding_window) have q/k/v biases.
++        qkv_bias = hasattr(config, "use_sliding_window")
+         self.q_proj = nn.Linear(
+-            self.hidden_size, self.num_heads * self.head_dim, bias=False
++            self.hidden_size, self.num_heads * self.head_dim, bias=qkv_bias
+         )
+         self.k_proj = nn.Linear(
+-            self.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
++            self.hidden_size, self.num_key_value_heads * self.head_dim, bias=qkv_bias
+         )
+         self.v_proj = nn.Linear(
+-            self.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
++            self.hidden_size, self.num_key_value_heads * self.head_dim, bias=qkv_bias
+         )
+         self.o_proj = nn.Linear(
+             self.num_heads * self.head_dim, self.hidden_size, bias=False
+@@ -493,23 +530,33 @@ class LlamaAttention(nn.Module):
+         self._init_rope()
+ 
+     def _init_rope(self):
+-        if self.config.rope_scaling is None:
++        # rope base from config.rope_theta; "llama3" rope scaling for Llama-3
++        base = getattr(self.config, "rope_theta", 10000)
++        rs = self.config.rope_scaling
++        rtype = None if rs is None else rs.get("rope_type", rs.get("type"))
++        if rs is None or rtype == "default":
+             self.rotary_emb = LlamaRotaryEmbedding(
+-                self.head_dim, max_position_embeddings=self.max_position_embeddings
++                self.head_dim, max_position_embeddings=self.max_position_embeddings, base=base
++            )
++        elif rtype == "llama3":
++            self.rotary_emb = Llama3RotaryEmbedding(
++                self.head_dim, max_position_embeddings=self.max_position_embeddings, base=base, rope_scaling=rs
+             )
+         else:
+-            scaling_type = self.config.rope_scaling["type"]
+-            scaling_factor = self.config.rope_scaling["factor"]
++            scaling_type = rtype
++            scaling_factor = rs["factor"]
+             if scaling_type == "linear":
+                 self.rotary_emb = LlamaLinearScalingRotaryEmbedding(
+                     self.head_dim,
+                     max_position_embeddings=self.max_position_embeddings,
++                    base=base,
+                     scaling_factor=scaling_factor,
+                 )
+             elif scaling_type == "dynamic":
+                 self.rotary_emb = LlamaDynamicNTKScalingRotaryEmbedding(
+                     self.head_dim,
+                     max_position_embeddings=self.max_position_embeddings,
++                    base=base,
+                     scaling_factor=scaling_factor,
+                 )
+             else:
+diff --git a/opt_classic/tree.py b/opt_classic/tree.py
+index d2e98ed..3dd89f9 100644
+--- a/opt_classic/tree.py
++++ b/opt_classic/tree.py
+@@ -32,6 +32,7 @@ class Tree:
+         return output_dict
+     
+     def add(self,logits):
++        self.kv_cache_mask.zero_()
+         logits, ids = torch.topk(logits[0], k=self.nnodes,dim=-1)
+         last_layer_weights=self.weight_matrix[self.depth-1].unsqueeze(1)
+         logits=logits*last_layer_weights

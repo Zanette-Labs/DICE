@@ -1,0 +1,8 @@
+{
+  "gpu": "NVIDIA H200",
+  "gpu_count": 4,
+  "model": "Qwen3.8-27B:d92605d028e3",
+  "draft": "Qwen3.8-27B-EAGLE4:7d98b1adcbb6",
+  "engine": "vllm 0.32.0rc1.dev283+eagle.5",
+  "dtype": "torch.bfloat16"
+}

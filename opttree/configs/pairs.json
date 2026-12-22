@@ -1,0 +1,112 @@
+{
+  "vicuna-33b_vicuna-7b": {
+    "row": "Vicuna-33B / Vicuna-7B",
+    "target": "lmsys/vicuna-33b-v1.3",
+    "drafter": "lmsys/vicuna-7b-v1.3",
+    "gpus": 1,
+    "dtype": "float16",
+    "chat_template": "fastchat-vicuna",
+    "max_positions": 4096,
+    "max_total_tokens": 1920,
+    "baseline": {
+      "nodes": 120,
+      "threshold": 0.7,
+      "max_depth": 12
+    },
+    "dice": {
+      "nodes": 120,
+      "threshold": 0.7,
+      "max_depth": 12,
+      "alpha": 1.26483787882232,
+      "sigma": 1.310534375092028
+    }
+  },
+  "qwen2-72b_qwen2-7b": {
+    "row": "Qwen2-72B / Qwen2-7B",
+    "target": "Qwen/Qwen2-72B-Instruct",
+    "drafter": "Qwen/Qwen2-7B-Instruct",
+    "gpus": 2,
+    "dtype": "bfloat16",
+    "chat_template": "tokenizer",
+    "max_positions": 4096,
+    "max_total_tokens": 3900,
+    "baseline": {
+      "nodes": 60,
+      "threshold": 0.7,
+      "max_depth": 16
+    },
+    "dice": {
+      "nodes": 60,
+      "threshold": 0.7,
+      "max_depth": 10,
+      "alpha": 1.2608205184537038,
+      "sigma": 1.056726265504268
+    }
+  },
+  "llama-3.1-70b_llama-3.2-1b": {
+    "row": "Llama-3.1-70B / Llama-3.2-1B",
+    "target": "meta-llama/Llama-3.1-70B-Instruct",
+    "drafter": "unsloth/Llama-3.2-1B-Instruct",
+    "gpus": 2,
+    "dtype": "float16",
+    "chat_template": "tokenizer",
+    "max_positions": 4096,
+    "max_total_tokens": 3900,
+    "baseline": {
+      "nodes": 60,
+      "threshold": 0.7,
+      "max_depth": 8
+    },
+    "dice": {
+      "nodes": 60,
+      "threshold": 0.5,
+      "max_depth": 12,
+      "alpha": 1.2624805185247308,
+      "sigma": 1.1485874582600941
+    }
+  },
+  "llama-3.1-70b_llama-3.1-8b": {
+    "row": "Llama-3.1-70B / Llama-3.1-8B",
+    "target": "meta-llama/Llama-3.1-70B-Instruct",
+    "drafter": "meta-llama/Llama-3.1-8B-Instruct",
+    "gpus": 2,
+    "dtype": "float16",
+    "chat_template": "tokenizer",
+    "max_positions": 4096,
+    "max_total_tokens": 3900,
+    "baseline": {
+      "nodes": 120,
+      "threshold": 0.7,
+      "max_depth": 10
+    },
+    "dice": {
+      "nodes": 60,
+      "threshold": 0.7,
+      "max_depth": 16,
+      "alpha": 1.1330398119558855,
+      "sigma": 0.8758041456318728
+    }
+  },
+  "deepseek-r1-70b_deepseek-r1-8b": {
+    "row": "DeepSeek-R1-Distill-Llama-70B / DeepSeek-R1-Distill-Llama-8B",
+    "target": "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+    "drafter": "deepseek-ai/DeepSeek-R1-Distill-Llama-8B",
+    "gpus": 2,
+    "dtype": "float16",
+    "chat_template": "tokenizer",
+    "max_positions": 4096,
+    "max_total_tokens": 3900,
+    "baseline": {
+      "nodes": 120,
+      "threshold": 0.7,
+      "max_depth": 12
+    },
+    "dice": {
+      "nodes": 120,
+      "threshold": 0.7,
+      "max_depth": 12,
+      "alpha": 1.266693019143011,
+      "sigma": 1.4146369062440107
+    }
+  }
+}

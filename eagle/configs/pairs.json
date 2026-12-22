@@ -1,0 +1,38 @@
+{
+  "qwen2-7b": {
+    "target": "Qwen/Qwen2-7B-Instruct", "head": "yuhuili/EAGLE-Qwen2-7B-Instruct",
+    "eagle": 2, "depth": 5, "gpus": 1, "system_prompt": true,
+    "alpha": 1.161, "sigma": 1.310, "dice_scales": [0.885725, 0.763119],
+    "top_p": {"specbench": 1.0, "speedbench": 1.0}
+  },
+  "qwen2-72b": {
+    "target": "Qwen/Qwen2-72B-Instruct", "head": "yuhuili/EAGLE-Qwen2-72B-Instruct",
+    "eagle": 2, "depth": 5, "gpus": 2, "system_prompt": true,
+    "alpha": 1.219, "sigma": 1.664, "dice_scales": [0.732296, 0.600869],
+    "top_p": {"specbench": 1.0, "speedbench": 1.0}
+  },
+  "mixtral-8x7b": {
+    "target": "mistralai/Mixtral-8x7B-Instruct-v0.1", "head": "yuhuili/EAGLE-mixtral-instruct-8x7B",
+    "eagle": 2, "depth": 5, "gpus": 1, "system_prompt": false,
+    "alpha": 1.509, "sigma": 3.012, "dice_scales": [0.501093, 0.331966],
+    "top_p": {"specbench": 1.0, "speedbench": 1.0}
+  },
+  "llama31-8b": {
+    "target": "meta-llama/Llama-3.1-8B-Instruct", "head": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+    "eagle": 3, "depth": 7, "gpus": 1, "system_prompt": true,
+    "alpha": 1.204, "sigma": 1.166, "dice_scales": [1.032741, 0.857953],
+    "top_p": {"specbench": 1.0, "speedbench": 0.99}
+  },
+  "llama31-70b": {
+    "target": "meta-llama/Llama-3.1-70B-Instruct", "head": "yuhuili/EAGLE3-LLaMA3.3-Instruct-70B",
+    "eagle": 3, "depth": 7, "gpus": 2, "system_prompt": true,
+    "alpha": 1.178, "sigma": 1.283, "dice_scales": [0.918705, 0.779707],
+    "top_p": {"specbench": 1.0, "speedbench": 1.0}
+  },
+  "deepseek-8b": {
+    "target": "deepseek-ai/DeepSeek-R1-Distill-Llama-8B", "head": "yuhuili/EAGLE3-DeepSeek-R1-Distill-LLaMA-8B",
+    "eagle": 3, "depth": 7, "gpus": 1, "system_prompt": false,
+    "alpha": 1.276, "sigma": 1.265, "dice_scales": [1.008485, 0.790417],
+    "top_p": {"specbench": 1.0, "speedbench": 1.0}
+  }
+}

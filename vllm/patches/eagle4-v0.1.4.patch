@@ -1,0 +1,586 @@
+--- a/eagle_harness/vllm/candidate_gather.py
++++ b/eagle_harness/vllm/candidate_gather.py
+@@ -70,7 +70,9 @@
+             self._allocate(x)
+         rows, width = x.shape
+         world = self.group.world_size
+-        if self.out is None or rows > self.max_rows or x.dtype != self.out.dtype or not x.is_contiguous():
++        # multimem stores write each rank's chunk at rank * rows * width elements: chunks must stay 16-byte aligned
++        if (self.out is None or rows > self.max_rows or x.dtype != self.out.dtype or not x.is_contiguous()
++                or (rows * width * x.element_size()) % 16):
+             return self.group.all_gather(x, dim=0)
+         out = self.out[: world * rows * width].view(world * rows, width)
+         if x.is_cuda and not torch.cuda.is_current_stream_capturing():
+--- a/eagle_harness/vllm/gdn_tree_verify.py
++++ b/eagle_harness/vllm/gdn_tree_verify.py
+@@ -228,8 +228,11 @@
+     numel,
+     BLOCK: tl.constexpr,
+     DTYPE: tl.constexpr,
++    SPLITS: tl.constexpr,
+ ):
+-    b, layer, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    # program (request, layer, split): the split's blocks in a loop, so a request with nothing to move costs one program
++    # per (layer, split) instead of one per block
++    b, layer, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+     state = tl.load(idx_mapping_ptr + b)
+     length = tl.load(path_len_ptr + state)
+     last = tl.load(path_ptr + state * stride_path + length - 1)
+@@ -238,11 +241,12 @@
+     dst_slot = tl.load(slots_ptr + length - 1).to(tl.int64)
+     if (last != length - 1) & (src_slot > NULL_BLOCK_ID) & (dst_slot > NULL_BLOCK_ID):
+         base = tl.load(ssm_ptrs + layer).to(tl.pointer_type(DTYPE))
+-        offs = block * BLOCK + tl.arange(0, BLOCK)
+-        mask = offs < numel
+-        tl.store(
+-            base + dst_slot * stride_slot + offs, tl.load(base + src_slot * stride_slot + offs, mask=mask), mask=mask
+-        )
++        for block in range(split, tl.cdiv(numel, BLOCK), SPLITS):
++            offs = block * BLOCK + tl.arange(0, BLOCK)
++            mask = offs < numel
++            tl.store(
++                base + dst_slot * stride_slot + offs, tl.load(base + src_slot * stride_slot + offs, mask=mask), mask=mask
++            )
+ 
+ 
+ _TL_DTYPES = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
+@@ -306,7 +310,8 @@
+             num_warps=1,
+         )
+         block = 1024
+-        _move_state_kernel[(num_reqs, num_layers, triton.cdiv(self.ssm_numel, block))](
++        splits = min(16, triton.cdiv(self.ssm_numel, block))
++        _move_state_kernel[(num_reqs, num_layers, splits)](
+             self.ssm_ptrs,
+             self.slots_ptrs,
+             self.slots_strides,
+@@ -318,5 +323,6 @@
+             self.ssm_numel,
+             BLOCK=block,
+             DTYPE=self.ssm_dtype,
++            SPLITS=splits,
+             num_warps=4,
+         )
+--- a/eagle_harness/vllm/model_rows.py
++++ b/eagle_harness/vllm/model_rows.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import contextlib
++import types
+ from collections.abc import Callable
+ from typing import Any
+ 
+@@ -15,9 +16,11 @@
+     get_tensor_model_parallel_rank,
+     get_tensor_model_parallel_world_size,
+     tensor_model_parallel_all_gather,
++    tensor_model_parallel_all_reduce,
+ )
+ from vllm.platforms import current_platform
+ 
++from eagle_harness.vllm import fused_rows
+ from eagle_harness.vllm.draft_rows import stack_layer_input
+ 
+ Attend = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+@@ -33,36 +36,55 @@
+ 
+     # ---- the draft layer on rows with caller-supplied attention
+     def forward_rows(
+-        self, input_ids: torch.Tensor, positions: torch.Tensor, hidden_states: torch.Tensor, attend: Attend
++        self,
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        hidden_states: torch.Tensor,
++        attend: Attend,
++        step_slots: tuple[torch.Tensor, torch.Tensor, int, int] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """``forward`` with ``attend(q, k, v)`` in place of the layer's attention.
+ 
+         Returns ``(normed, hidden)``: the final-norm output (the candidate head's input) and the hidden
+         state the next draft forward takes as input. The rows run outside torch.compile, where vLLM's
+         custom ops would fall back to their unfused torch code: they use the CUDA kernels instead.
++        ``step_slots``: ``(ancestors [bs, K, depth] int32, slots [bs, K], column, K)``: ``ancestors[:, :, column] = slots``
++        is written before ``attend`` runs (in the input kernel where :mod:`~eagle_harness.vllm.fused_rows` is on).
++        With fused rows, each row-parallel all-reduce, its residual add and the next RMSNorm are one launch.
+         """
+         model = self.model
+         layer = model.layers[0]
+         attn, mlp = layer.self_attn, layer.mlp
+         with _kernel_ops():
+-            x, residual = self._layer_input(input_ids, hidden_states)
++            x, residual = self._layer_input(input_ids, hidden_states, step_slots)
+             if getattr(layer, "eh_proj", None) is not None:
+                 residual = layer.eh_proj(x)
+                 x = layer.pre_attention_layernorm(residual)
+             qkv, _ = attn.qkv_proj(x)
+             q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+-            q, k = _kernel(attn.rotary_emb)(positions, q, k)
+-            x, _ = attn.o_proj(attend(q, k, v))
+-            x, residual = layer.post_attention_layernorm(x, residual)
++            # ``attend.kv_store`` (cache, blocks, offsets): the caller's draft KV write, which then rides on the rotary launch
++            kv_store = getattr(attend, "kv_store", None)
++            if kv_store is not None and fused_rows.can_rope_store(attn.rotary_emb, q, attn.head_dim):
++                fused_rows.rope_store(q, k, v, positions, attn.rotary_emb, *kv_store, attn.head_dim)
++                a = attend(q, None, None)  # keys and values already stored
++            else:
++                q, k = _kernel(attn.rotary_emb)(positions, q, k)
++                a = attend(q, k, v)
++            x, residual = _reduce_add_norm(attn.o_proj, a, residual, layer.post_attention_layernorm)
+             if getattr(self, "latent_moe", False):
+                 x = self._moe_rows(mlp, x)
++                normed, summed = model.norm(x, residual)
+             else:
+                 gate_up, _ = mlp.gate_up_proj(x)
+-                x, _ = mlp.down_proj(_kernel(mlp.act_fn)(gate_up))
+-            normed, summed = model.norm(x, residual)
++                normed, summed = _reduce_add_norm(mlp.down_proj, _kernel(mlp.act_fn)(gate_up), residual, model.norm)
+         return normed, normed if model.norm_output else summed
+ 
+-    def _layer_input(self, input_ids: torch.Tensor, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    def _layer_input(
++        self,
++        input_ids: torch.Tensor,
++        hidden_states: torch.Tensor,
++        step_slots: tuple[torch.Tensor, torch.Tensor, int, int] | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
+         """``(cat([input_layernorm(embed(ids)), hidden_norm(hidden)], -1), residual)`` of the draft layer.
+ 
+         On CUDA, with a vocab whose shards are plain slices, it is two launches instead of five: the token rows come
+@@ -70,7 +92,26 @@
+         beside the hidden rows (:func:`stack_layer_input`), then one RMSNorm call with a per-row weight normalises all
+         ``2 * rows`` rows into the concatenated layout. The rows go through the same norm kernel as before."""
+         layer = self.model.layers[0]
+-        if not self._fused_layer_input(layer, hidden_states):
++        fused = self._fused_layer_input(layer, hidden_states)
++        if fused and fused_rows.ENABLED and hidden_states.dtype == torch.bfloat16:
++            anc, slots, column, top_k = step_slots if step_slots is not None else (None, None, 0, 1)
++            x = fused_rows.step_input(
++                self._full_embed,
++                input_ids,
++                hidden_states,
++                layer.input_layernorm.weight,
++                layer.hidden_norm.weight,
++                layer.input_layernorm.variance_epsilon,
++                ancestors=anc,
++                slots=slots,
++                anc_col=column,
++                top_k=top_k,
++            )
++            return x, hidden_states
++        if step_slots is not None:
++            anc, slots, column, _ = step_slots
++            anc[:, :, column] = slots.to(torch.int32)
++        if not fused:
+             embeds = layer.input_layernorm(self.model.embed_input_ids(input_ids))
+             x = layer.hidden_norm(hidden_states)
+             residual = x if self._norm_before_residual else hidden_states
+@@ -80,6 +121,42 @@
+         normed = ir.ops.rms_norm(stacked, self._input_norm_weights[: 2 * rows], layer.input_layernorm.variance_epsilon)
+         return normed.view(rows, 2 * hidden_size), hidden_states
+ 
++    def _full_embedding_table(self) -> torch.Tensor | None:
++        """The whole embedding table on every rank (built once, an all-gather of the vocab shards: every rank calls it
++        at the same point), or None where the shards are not plain slices of the vocabulary."""
++        if getattr(self, "_full_embed", None) is not None:
++            return self._full_embed
++        embed = self.model.embed_tokens
++        shard = embed.shard_indices
++        per_rank = embed.weight.shape[0]
++        if (
++            shard.num_added_elements != 0
++            or shard.num_org_vocab_padding != 0
++            or shard.org_vocab_start_index != get_tensor_model_parallel_rank() * per_rank
++        ):
++            return None
++        weight = embed.weight.detach()
++        self._full_embed = tensor_model_parallel_all_gather(weight, dim=0) if self.tp_size > 1 else weight
++        return self._full_embed
++
++    def enable_full_embed_forward(self) -> bool:
++        """Fused rows: the draft's own (compiled) forward looks token rows up in the full table too, in place of the
++        vocab-parallel lookup and its TP all-reduce, which adds only zeros (the same values, one launch instead of four
++        in the draft prefill). Call after the weights are loaded, before the first forward."""
++        if not fused_rows.ENABLED or self.tp_size <= 1 or not current_platform.is_cuda():
++            return False
++        table = self._full_embedding_table()
++        if table is None:
++            return False
++        inner = self.model
++        inner.register_buffer("_eh_full_embed", table, persistent=False)
++
++        def embed_input_ids(module: Any, input_ids: torch.Tensor) -> torch.Tensor:
++            return torch.nn.functional.embedding(input_ids, module._eh_full_embed)
++
++        inner.embed_input_ids = types.MethodType(embed_input_ids, inner)
++        return True
++
+     def _fused_layer_input(self, layer: Any, hidden_states: torch.Tensor) -> bool:
+         """Whether :meth:`_layer_input` takes the two-launch path (builds its tables on the first eager call)."""
+         if self._input_norm_weights is not None:
+@@ -94,23 +171,28 @@
+             or not all(norm.has_weight for norm in norms)
+         ):
+             return False
+-        embed = self.model.embed_tokens
+-        shard = embed.shard_indices
+-        per_rank = embed.weight.shape[0]
+-        if (
+-            shard.num_added_elements != 0
+-            or shard.num_org_vocab_padding != 0
+-            or shard.org_vocab_start_index != get_tensor_model_parallel_rank() * per_rank
+-        ):
++        if self._full_embedding_table() is None:
+             return False
+-        weight = embed.weight.detach()
+-        self._full_embed = tensor_model_parallel_all_gather(weight, dim=0) if self.tp_size > 1 else weight
+         self._input_norm_weights = (
+             torch.stack([norms[0].weight.detach(), norms[1].weight.detach()]).repeat(self._max_rows, 1).contiguous()
+         )
+         return hidden_states.shape[0] <= self._max_rows
+ 
+ 
++def _reduce_add_norm(proj: Any, x: torch.Tensor, residual: torch.Tensor, norm: Any) -> tuple[torch.Tensor, torch.Tensor]:
++    """``norm(proj(x), residual)`` of a row-parallel ``proj``: one FlashInfer all-reduce + add + RMSNorm launch where
++    :func:`~eagle_harness.vllm.fused_rows.allreduce_add_norm` applies, else vLLM's projection (its all-reduce) and the
++    norm's fused add."""
++    partial = fused_rows.row_parallel_partial(proj, x) if fused_rows.ENABLED else None
++    if partial is not None:
++        out = fused_rows.allreduce_add_norm(partial, residual, norm)
++        if out is not None:
++            return out
++        return norm(tensor_model_parallel_all_reduce(partial), residual)
++    y, _ = proj(x)
++    return norm(y, residual)
++
++
+ def _kernel(op: Any) -> Callable[..., Any]:
+     """The CUDA-kernel forward of a vLLM custom op where the platform has one, else the op's own dispatch."""
+     return op.forward_cuda if current_platform.is_cuda_alike() else op
+--- a/eagle_harness/vllm/models.py
++++ b/eagle_harness/vllm/models.py
+@@ -26,6 +26,7 @@
+ import contextlib
+ import copy
+ import logging
++import os as _os
+ from typing import Any
+ 
+ import torch
+@@ -56,6 +57,7 @@
+     latent_moe_config,
+ )
+ from eagle_harness.models.low_rank_head import low_rank_scores
++from eagle_harness.vllm import fused_rows
+ from eagle_harness.vllm.candidate_gather import CandidateGather
+ from eagle_harness.vllm.model_rows import DraftRowsMixin, _kernel_ops
+ 
+@@ -116,7 +118,17 @@
+     from vllm.model_executor.models.nemotron_h import NemotronHMoE
+ 
+     moe_config = latent_moe_config(config)
+-    return NemotronHMoE(moe_config, quant_config=None, parallel_config=vllm_config.parallel_config, prefix=prefix)
++    # $EH_DRAFT_MOE_QUANT: the draft's routed experts quantized at load by vLLM's online quantization (e.g.
++    # fp8_per_tensor), the rest of the draft unquantized. Unset: the released bf16 experts.
++    quant_config = None
++    scheme = _os.environ.get("EH_DRAFT_MOE_QUANT")
++    if scheme:
++        from vllm.config.quantization import QuantizationConfigArgs
++        from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
++
++        quant_config = OnlineQuantizationConfig(QuantizationConfigArgs(moe=scheme))
++        logger.info("eagle_harness: draft routed experts quantized online as %s", scheme)
++    return NemotronHMoE(moe_config, quant_config=quant_config, parallel_config=vllm_config.parallel_config, prefix=prefix)
+ 
+ 
+ class _Eagle4DecoderLayer(Eagle3LlamaDecoderLayer):
+@@ -270,9 +282,74 @@
+ 
+     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         """vLLM's per-chunk RMSNorms and ``fc`` over the aux hidden states, with the norms on vLLM's CUDA kernel: the draft
+-        prefill calls this eagerly, where the native norm is ~7 launches per chunk (~45 us each at TP4)."""
+-        with _kernel_ops():
+-            return super().combine_hidden_states(hidden_states)
++        prefill calls this eagerly, where the native norm is ~7 launches per chunk (~45 us each at TP4).
++
++        With fused rows (:mod:`~eagle_harness.vllm.fused_rows`): the FC runs as column shards gathered over multicast
++        (:class:`~eagle_harness.vllm.fused_rows.ColumnFC`), and input that :meth:`prenormed_aux` built skips the norms."""
++        prenormed, self._aux_prenormed = getattr(self, "_aux_prenormed", False), False
++        fc = self._column_fc()
++        if fc is None and not prenormed:
++            with _kernel_ops():
++                return super().combine_hidden_states(hidden_states)
++        inner = self.model
++        if not prenormed:
++            if not inner.use_aux_hidden_state:
++                return hidden_states
++            with _kernel_ops():
++                if inner.norm_before_fc:
++                    hidden_states = inner.input_norm(hidden_states)
++                if inner.fc_norm is not None:
++                    chunks = hidden_states.chunk(inner.num_aux_hidden_states, dim=-1)
++                    hidden_states = torch.cat([norm(chunk) for norm, chunk in zip(inner.fc_norm, chunks)], dim=-1)
++        if fc is not None:
++            return fc(hidden_states)
++        out = inner.fc(hidden_states)
++        return out[0] if isinstance(out, tuple) else out
++
++    def _column_fc(self) -> Any:
++        """The FC as column shards (None: replicated, as vLLM's): built on the first call, outside graph captures."""
++        fc = getattr(self, "_eh_column_fc", None)
++        if fc is not None or getattr(self, "_eh_column_fc_tried", False):
++            return fc
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        self._eh_column_fc_tried = True
++        weight = getattr(getattr(self.model, "fc", None), "weight", None)
++        if (
++            not fused_rows.ENABLED
++            or self.tp_size <= 1
++            or weight is None
++            or getattr(self.model.fc, "bias", None) is not None
++            or weight.shape[0] % self.tp_size
++        ):
++            return None
++        rows = 24 * self.vllm_config.scheduler_config.max_num_seqs  # decode verify batches; prefill chunks take NCCL
++        self._eh_column_fc = fused_rows.ColumnFC(weight, rows)
++        return self._eh_column_fc
++
++    def prenormed_aux(self, aux: list[torch.Tensor], src: torch.Tensor) -> torch.Tensor | None:
++        """``cat([fc_norm_i(aux_i[src])])`` in one launch for the next :meth:`combine_hidden_states` (which then skips the
++        norms), or None where the FC input is not per-chunk norms of bf16 states (the caller gathers as before)."""
++        inner = self.model
++        norms = getattr(inner, "fc_norm", None)
++        if (
++            not fused_rows.ENABLED
++            or not getattr(inner, "use_aux_hidden_state", False)
++            or getattr(inner, "norm_before_fc", False)
++            or norms is None
++            or len(norms) != len(aux)
++            or not 1 <= len(aux) <= 4
++            or any(a.dtype != torch.bfloat16 or a.dim() != 2 or a.stride(1) != 1 for a in aux)
++            or len({norm.variance_epsilon for norm in norms}) != 1
++            or not all(getattr(norm, "has_weight", True) and norm.weight is not None for norm in norms)
++        ):
++            return None
++        weights = getattr(self, "_eh_fc_norm_weights", None)
++        if weights is None:
++            weights = self._eh_fc_norm_weights = torch.stack([norm.weight.detach() for norm in norms]).contiguous()
++        out = fused_rows.aux_gather_norm(aux, src, weights, norms[0].variance_epsilon)
++        self._aux_prenormed = True
++        return out
+ 
+     def _moe_rows(self, mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+         """The MoE block on draft rows. vLLM's fused-MoE op finds its layer through the forward context, which the
+--- a/eagle_harness/vllm/plugin.py
++++ b/eagle_harness/vllm/plugin.py
+@@ -64,6 +64,12 @@
+     if "Eagle3ForHarness" not in ModelRegistry.get_supported_archs():
+         ModelRegistry.register_model("Eagle3ForHarness", "eagle_harness.vllm.eagle3:Eagle3ForHarness")
+     logger.info("eagle-harness: registered speculative method %s and draft %s", METHOD_NAME, DRAFT_ARCHITECTURE)
++    from eagle_harness.vllm.dice import install as install_dice
++
++    install_dice()  # $EH_DICE unset: the released tree
++    from eagle_harness.vllm.shard_verify import install as install_shard_verify
++
++    install_shard_verify()  # $EH_SHARD_VERIFY=0: Gumbel-max verification on gathered full-vocabulary logits
+     return True
+ 
+ 
+--- a/eagle_harness/vllm/speculator.py
++++ b/eagle_harness/vllm/speculator.py
+@@ -107,6 +107,9 @@
+             )
+             check_data_key(self.speculative_config, key)
+         super().load_model(target_model)
++        enable = getattr(self.model, "enable_full_embed_forward", None)
++        if enable is not None and enable():
++            logger.info("eagle_harness: draft forward embeds from the full table (no vocab-parallel all-reduce)")
+         if self.tree_mode:
+             (self.draft_layer_name,) = self.draft_attn_layer_names
+             layer = self.vllm_config.compilation_config.static_forward_context[self.draft_layer_name]
+@@ -308,8 +311,15 @@
+                 width=self.stage.width,
+             )
+             src = self.src_rows[: last_hidden_states.shape[0]]
+-            last_hidden_states = last_hidden_states[src]
+-            aux_hidden_states = [aux[src] for aux in aux_hidden_states] if aux_hidden_states else aux_hidden_states
++            # With aux states, vLLM's draft prefill reads only them (fc over the per-chunk norms): one launch gathers and
++            # norms them (fused rows), and last_hidden_states stays unread.
++            prenormed = getattr(self.model, "prenormed_aux", None)
++            pre = prenormed(aux_hidden_states, src) if aux_hidden_states and prenormed is not None else None
++            if pre is not None:
++                aux_hidden_states = [pre]
++            else:
++                last_hidden_states = last_hidden_states[src]
++                aux_hidden_states = [aux[src] for aux in aux_hidden_states] if aux_hidden_states else aux_hidden_states
+         draft_prefill(last_hidden_states, aux_hidden_states, 1)
+         drafts = self.draft_tokens[:num_reqs]
+         drafts.fill_(-1)
+--- a/eagle_harness/vllm/tree_accept.py
++++ b/eagle_harness/vllm/tree_accept.py
+@@ -129,6 +129,9 @@
+ class TreeRejectionSampler(RejectionSampler):
+     """vLLM's rejection sampler with the chain rule replaced by the tree walk, for greedy and sampled requests."""
+ 
++    _eh_shard_ok = True  # a Gumbel-max draw per verify row: shard_verify.py may run it on the vocabulary shards
++    _eh_shard = None
++
+     def __init__(
+         self,
+         sampler: Sampler,
+@@ -193,6 +196,19 @@
+         # `pos` holds chain positions; a tree row's own position is the root's plus its depth.
+         depth = self.stage.slot_depths[expanded_idx_mapping.long(), expanded_local_pos.long()]
+         row_pos = pos - expanded_local_pos + depth
++        shard = getattr(self, "_eh_shard", None)
++        if shard is not None:  # the same Gumbel-max draw on the vocabulary shards (shard_verify.py)
++            from eagle_harness.vllm.shard_verify import shard_gumbel_target, shard_rows
++
++            _, rank, world, vocab, gather = shard
++            states = self.sampler.sampling_states
++            target = shard_gumbel_target(shard_rows(logits, shard), rank, world, vocab, expanded_idx_mapping,
++                                         states.temperature.gpu, states.seeds.gpu, row_pos, gather,
++                                         use_fp64=self.sampler.use_fp64_gumbel)
++            sampled, num_sampled = accept_tree(
++                target, verify_draft_sampled, cu_num_logits, idx_mapping, self.stage.slot_parents, self.store
++            )
++            return logits, sampled, num_sampled
+         processed = self.sampler.apply_sampling_params(
+             logits,
+             expanded_idx_mapping,
+--- a/eagle_harness/vllm/tree_drafter.py
++++ b/eagle_harness/vllm/tree_drafter.py
+@@ -18,7 +18,8 @@
+ 
+ from __future__ import annotations
+ 
+-from contextlib import contextmanager
++import os
++from contextlib import ExitStack, contextmanager
+ from typing import Any, Mapping
+ 
+ import torch
+@@ -29,6 +30,14 @@
+ from eagle_harness.vllm.draft_attention import tree_step_attention
+ from eagle_harness.vllm.draft_rows import draft_step_slots, store_rows_kv
+ 
++# $EH_NESTED_IF (default 1): capture step s+1's conditional node inside step s's body, so once the depth stop says done the
++# remaining steps cost nothing. The released capture puts every step in a sibling IF node on the same flag: a skipped node
++# still evaluates its condition (a handle kernel and ~10 us of idle GPU each). Same steps, same kernels, same tokens.
++_NESTED_IF = os.environ.get("EH_NESTED_IF", "1") != "0"
++# $EH_DFS_ROWS (default 1): verify rows in pre-order, best child first (:mod:`~eagle_harness.kernels.dfs_rows`): a round
++# that accepts along the best children needs no move of its linear-attention state and KV into chain order.
++_DFS_ROWS = os.environ.get("EH_DFS_ROWS", "1") != "0"
++
+ 
+ class TreeDrafter:
+     def __init__(
+@@ -83,6 +92,7 @@
+         self._graph_pool = None
+         self._capture_stream = None
+         self._conditional_stream = None
++        self._nested_streams: list = []
+ 
+     def bind_cache(self, kv_cache: torch.Tensor, table_block_size: int) -> None:
+         """The draft layer's KV cache ``[blocks, heads, slots, 2 * head_dim]``, viewed ``[blocks, slots, heads, 2 * D]``;
+@@ -123,6 +133,8 @@
+                 self._graph_pool = torch.cuda.graph_pool_handle()
+                 self._capture_stream = torch.cuda.Stream(device=self.device)
+                 self._conditional_stream = torch.cuda.Stream(device=self.device)
++                # one serial stream per nesting level (a stream captures into one graph at a time)
++                self._nested_streams = [torch.cuda.Stream(device=self.device) for _ in range(max(1, self.depth))]
+             assert self._capture_stream is not None
+             graph = torch.cuda.CUDAGraph()
+             with graph_capture(device=self.device) as capture:
+@@ -178,6 +190,16 @@
+             table_block=self.table_block_size,
+             cache_block=self.kv_view.shape[1],
+         )
++        if stop is not None and _NESTED_IF:
++            with ExitStack() as nest:
++                for step in range(1, self.depth):
++                    args = (slots[:, step - 1], blocks[step - 1], offsets[step - 1], positions[step - 1])
++                    if step > first:  # runs only if the previous step ran and kept growing
++                        nest.enter_context(self._capture_if(stop, level=step - first - 1))
++                    self._step(num_reqs, step, committed, block_table, *args)
++                    if first <= step < steps:
++                        self._decide(num_reqs, step, count, first)
++            return
+         for step in range(1, self.depth):
+             args = (slots[:, step - 1], blocks[step - 1], offsets[step - 1], positions[step - 1])
+             if stop is None:
+@@ -189,21 +211,23 @@
+                     self._decide(num_reqs, step, count, first)
+ 
+     @contextmanager
+-    def _capture_if(self, graph):
++    def _capture_if(self, graph, level: int | None = None):
+         if graph is None:
+             yield
+             return
+         graph.begin_capture_to_if_node(self._go)
+         child = torch.cuda.current_stream(self.device)
+         # PyTorch creates a fresh child stream per node. Allocator blocks are stream-keyed,
+-        # so route serial conditional work through one stream to reuse the shared pool.
+-        assert self._conditional_stream is not None
+-        self._conditional_stream.wait_stream(child)
++        # so route serial conditional work through one stream to reuse the shared pool
++        # (nested nodes: one stream per level).
++        stream = self._conditional_stream if level is None else self._nested_streams[level]
++        assert stream is not None
++        stream.wait_stream(child)
+         try:
+-            with torch.cuda.stream(self._conditional_stream):
++            with torch.cuda.stream(stream):
+                 yield
+         finally:
+-            child.wait_stream(self._conditional_stream)
++            child.wait_stream(stream)
+             graph.end_capture_to_conditional_node()
+ 
+     def _decide(self, bs: int, step: int, count: int, first: int) -> None:
+@@ -244,11 +268,11 @@
+         cache's own blocks, flat), ``positions`` ``[bs * K]``."""
+         tree = self.tree
+         rows = bs * self.top_k
+-        tree.set_step_slots(bs, step, slots)
+ 
+-        def attend(q: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
++        def attend(q: torch.Tensor, key: torch.Tensor | None, value: torch.Tensor | None) -> torch.Tensor:
+             heads, dim = self.num_heads, self.head_dim
+-            store_rows_kv(self.kv_view, key, value, blocks, offsets)
++            if key is not None:  # None: the forward wrote them with its rotary launch (``attend.kv_store``)
++                store_rows_kv(self.kv_view, key, value, blocks, offsets)
+             out = tree_step_attention(
+                 q.view(rows, heads, dim),
+                 self.kv_view,
+@@ -262,7 +286,16 @@
+             )
+             return out.view(rows, heads * dim)
+ 
+-        normed, hidden = self.model.forward_rows(tree.front_tokens[:rows], positions, tree.front_hidden[:rows], attend)
++        attend.kv_store = (self.kv_view, blocks, offsets)
++
++        # the frontier's draft KV slots go into ``ancestors`` (``DraftTree.set_step_slots``) before ``attend`` reads them
++        normed, hidden = self.model.forward_rows(
++            tree.front_tokens[:rows],
++            positions,
++            tree.front_hidden[:rows],
++            attend,
++            step_slots=(tree.ancestors[:bs], slots, step - 1, self.top_k),
++        )
+         probs, tokens = self.model.candidate_topk(normed, self.top_k)
+         tree.step(bs, step, probs, tokens, hidden)
+ 
+@@ -271,4 +304,9 @@
+         """The best ``count`` nodes of the grown tree as verify rows: ``(tokens [bs, count], parent_rows [bs, count + 1])``
+         (:meth:`~eagle_harness.core.draft_tree.DraftTree.verify_rows`: a parent's row before its children's, row 0 the
+         root)."""
+-        return self.tree.verify_rows(num_reqs, self.depth, count)
++        tokens, parents = self.tree.verify_rows(num_reqs, self.depth, count)
++        if _DFS_ROWS and tokens.is_cuda and parents.shape[1] <= 63:
++            from eagle_harness.kernels.dfs_rows import dfs_rows
++
++            tokens, parents = dfs_rows(tokens, parents)
++        return tokens, parents

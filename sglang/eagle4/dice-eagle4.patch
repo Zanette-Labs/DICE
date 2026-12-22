@@ -1,0 +1,816 @@
+diff --git a/eagle_harness/kernels/dice.py b/eagle_harness/kernels/dice.py
+new file mode 100644
+index 0000000..4ae61c5
+--- /dev/null
++++ b/eagle_harness/kernels/dice.py
+@@ -0,0 +1,334 @@
++# DICE kernels for the EAGLE-4 SGLang tree.
++"""Kernels of the DICE tree: the draft and the target read one Gumbel noise table.
++
++g(seed, pos, v) is a pure function of the request's seed, the token's absolute index in the sequence and the vocabulary
++id (a counter hash, no stored table). The target's token at ``pos`` is ``argmax_v(log p(v) + g(seed, pos, v))``, a sample
++of ``p`` whatever tree was drafted, and the draft ranks its children by ``l(v) + bT g(seed, pos, v)``, which estimates the
++probability of that same event given the noise.
++"""
++
++from __future__ import annotations
++
++from typing import Optional, Tuple
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _mix(x):
++    x = x ^ (x >> 30)
++    x = x * 0xBF58476D1CE4E5B9
++    x = x ^ (x >> 27)
++    x = x * 0x94D049BB133111EB
++    return x ^ (x >> 31)
++
++
++@triton.jit
++def _gumbel(seed, pos, v):
++    """seed, pos: uint64 scalars of the row; v: uint64 [B] token ids -> fp32 Gumbel(0, 1) [B]."""
++    h = _mix(seed * 0x9E3779B97F4A7C15 + pos * 0xD1B54A32D192ED03)
++    x = _mix(h + v * 0xABC98388FB8FAC03)
++    # u = (k + 0.5) 2^-24 from the top 24 bits. -log(u) comes from u for k < 2^23 and from v = 1 - u as -log1p(-v)
++    # (Kahan's w = 1 - v) otherwise, so g is finite for every k.
++    k = (x >> 40).to(tl.int32)
++    lo = k < 8388608
++    u = (k.to(tl.float32) + 0.5) * 5.9604644775390625e-08
++    v2 = ((16777215 - k).to(tl.float32) + 0.5) * 5.9604644775390625e-08
++    w = 1.0 - v2
++    log = tl.log(tl.where(lo, u, w))
++    e = tl.where(lo, -log, tl.where(w == 1.0, v2, log * (v2 / (w - 1.0))))
++    return -tl.log(e)
++
++
++@triton.jit
++def _dice_children(
++    LOGITS,
++    TOKENS,
++    SEEDS,
++    REQ,
++    SEQ,
++    ACCEPT,
++    BT,
++    SCALE,
++    OUT_TOKENS,
++    SCORES,
++    stride_l,
++    stride_t,
++    rows_per_req,
++    step,
++    NC: tl.constexpr,
++    K: tl.constexpr,
++    BLOCK: tl.constexpr,
++    USE_ACCEPT: tl.constexpr,
++):
++    row = tl.program_id(0)
++    b = row // rows_per_req
++    seed = tl.load(SEEDS + tl.load(REQ + b)).to(tl.uint64)
++    # The children's index: the round's root sits at seq_lens (the draft extend reads it before advancing seq_lens).
++    pos = tl.load(SEQ + b).to(tl.int64) + step + 1
++    if USE_ACCEPT:
++        pos += tl.load(ACCEPT + b).to(tl.int64)
++    c = tl.arange(0, BLOCK)
++    mask = c < NC
++    logits = tl.load(LOGITS + row * stride_l + c, mask=mask, other=float("-inf")).to(tl.float32)
++    tokens = tl.load(TOKENS + row * stride_t + c, mask=mask, other=0).to(tl.int64)
++    noise = _gumbel(seed, pos.to(tl.uint64), tokens.to(tl.uint64))
++    keys = tl.where(mask, logits + tl.load(BT + step) * noise, float("-inf"))
++    peak = tl.max(keys, 0)
++    e = tl.where(mask, tl.exp((keys - peak) / tl.load(SCALE + step)), 0.0)
++    probs = e / tl.sum(e, 0)
++    for j in tl.static_range(K):
++        best = tl.max(keys, 0)
++        at = tl.min(tl.where(keys == best, c, BLOCK), 0)
++        tl.store(OUT_TOKENS + row * K + j, tl.sum(tl.where(c == at, tokens, 0), 0))
++        tl.store(SCORES + row * K + j, tl.sum(tl.where(c == at, probs, 0.0), 0))
++        keys = tl.where(c == at, float("-inf"), keys)
++
++
++def dice_children(
++    logits: torch.Tensor,
++    token_ids: torch.Tensor,
++    count: int,
++    *,
++    seeds: torch.Tensor,
++    req_index: torch.Tensor,
++    seq_lens: torch.Tensor,
++    accept_lens: Optional[torch.Tensor],
++    bt: torch.Tensor,
++    step: int,
++    rows_per_req: int,
++    score_scale: torch.Tensor,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Top-``count`` children of each row under ``l + bT g``: ``(scores [rows, count] fp32, tokens [rows, count] i64)``,
++    best first. The scores are the softmax of ``(l + bT g) / score_scale`` over the row's candidates. All inputs are
++    device buffers, so the launch replays in a CUDA graph.
++
++    ``seeds``: int64 per request slot; ``req_index``: int64 ``[bs]`` slots; ``seq_lens``: int64 ``[bs]`` root indices;
++    ``accept_lens``: int64 ``[bs]`` added to them in the draft extend, else None;
++    ``bt``: fp32 ``[depths]`` b * T per draft step; ``score_scale``: fp32 ``[depths]`` per draft step, the temperature of
++    the scores alone (the children's order within a row does not depend on it).
++    """
++    rows, nc = logits.shape
++    device = logits.device
++    scores = torch.empty((rows, count), dtype=torch.float32, device=device)
++    tokens = torch.empty((rows, count), dtype=torch.int64, device=device)
++    if rows == 0:
++        return scores, tokens
++    _dice_children[(rows,)](
++        logits,
++        token_ids,
++        seeds,
++        req_index,
++        seq_lens,
++        accept_lens if accept_lens is not None else seq_lens,
++        bt,
++        score_scale,
++        tokens,
++        scores,
++        logits.stride(0),
++        token_ids.stride(0),
++        rows_per_req,
++        step,
++        NC=nc,
++        K=count,
++        BLOCK=triton.next_power_of_2(nc),
++        USE_ACCEPT=accept_lens is not None,
++        num_warps=4 if nc <= 256 else 8,
++    )
++    return scores, tokens
++
++
++
++# 17.34 below: the largest noise the 24-bit counter hash can give, -log(-log(1 - 2^-25)) = 25 ln 2, rounded up.
++
++
++@triton.jit
++def _noise_floor(TOP_PROB, TOP_AT, SEEDS, REQ, POS, FLOOR, GROUP, POS_OFF):
++    """The smallest probability that can still win a row: the row's likeliest token already scores ``log p + g``."""
++    n = tl.program_id(0)
++    seed = tl.load(SEEDS + tl.load(REQ + n // GROUP)).to(tl.uint64)
++    pos = (tl.load(POS + n).to(tl.int64) + POS_OFF).to(tl.uint64)
++    v = tl.full([1], tl.load(TOP_AT + n), tl.int64).to(tl.uint64)
++    score = tl.log(tl.load(TOP_PROB + n).to(tl.float32)) + _gumbel(seed, pos, v)
++    tl.store(FLOOR + n, tl.exp(tl.sum(score, 0) - 17.34))
++
++
++@triton.jit
++def _argmax_part(
++    P, stride, SEEDS, REQ, POS, FLOOR, BEST, AT, V, CH, GROUP, POS_OFF, C: tl.constexpr, BLOCK: tl.constexpr
++):
++    n = tl.program_id(0)
++    part = tl.program_id(1)
++    seed = tl.load(SEEDS + tl.load(REQ + n // GROUP)).to(tl.uint64)
++    pos = (tl.load(POS + n).to(tl.int64) + POS_OFF).to(tl.uint64)
++    floor = tl.load(FLOOR + n)
++    best = tl.full([BLOCK], float("-inf"), tl.float32)
++    best_at = tl.zeros([BLOCK], tl.int64)
++    lo = part * CH
++    for s in range(0, CH, BLOCK):
++        off = lo + s + tl.arange(0, BLOCK)
++        mask = (off < V) & (off < lo + CH)
++        p = tl.load(P + n * stride + off, mask=mask, other=0.0).to(tl.float32)
++        # A block of tokens too unlikely for any noise is skipped; p = 0 is a token the target's filters removed.
++        if tl.max(p, 0) >= floor:
++            x = tl.where(mask & (p > 0.0), tl.log(p) + _gumbel(seed, pos, off.to(tl.uint64)), float("-inf"))
++            better = x > best
++            best = tl.where(better, x, best)
++            best_at = tl.where(better, off.to(tl.int64), best_at)
++    top = tl.max(best, 0)
++    tl.store(BEST + n * C + part, top)
++    tl.store(AT + n * C + part, tl.min(tl.where(best == top, best_at, V), 0))
++
++
++@triton.jit
++def _argmax_reduce(BEST, AT, OUT, V, C: tl.constexpr):
++    n = tl.program_id(0)
++    off = tl.arange(0, C)
++    best = tl.load(BEST + n * C + off)
++    at = tl.load(AT + n * C + off)
++    top = tl.max(best, 0)
++    tl.store(OUT + n, tl.min(tl.where(best == top, at, V), 0))
++
++
++def noisy_argmax(
++    probs: torch.Tensor,
++    *,
++    seeds: torch.Tensor,
++    req_index: torch.Tensor,
++    positions: torch.Tensor,
++    group: int = 1,
++    pos_off: int = 0,
++    parts: int = 8,
++    block: int = 2048,
++) -> torch.Tensor:
++    """``argmax_v(log probs[n, v] + g(seed, pos[n] + pos_off, v))`` per row: int64 ``[N]``, a sample of each row.
++
++    ``probs``: ``[N, V]``, row-contiguous; ``group``: rows per request (the nodes of a tree); ``seeds``: int64 per request
++    slot; ``req_index``: int64 ``[N / group]`` slots; ``positions``: int64 ``[N]``.
++    """
++    n, vocab = probs.shape
++    device = probs.device
++    ch = triton.cdiv(triton.cdiv(vocab, parts), block) * block
++    best = torch.empty((n, parts), dtype=torch.float32, device=device)
++    at = torch.empty((n, parts), dtype=torch.int64, device=device)
++    out = torch.empty(n, dtype=torch.int64, device=device)
++    top_prob, top_at = probs.max(dim=-1)
++    floor = torch.empty(n, dtype=torch.float32, device=device)
++    _noise_floor[(n,)](top_prob, top_at, seeds, req_index, positions, floor, group, pos_off)
++    _argmax_part[(n, parts)](
++        probs,
++        probs.stride(0),
++        seeds,
++        req_index,
++        positions,
++        floor,
++        best,
++        at,
++        vocab,
++        ch,
++        group,
++        pos_off,
++        C=parts,
++        BLOCK=block,
++        num_warps=8,
++    )
++    _argmax_reduce[(n,)](best, at, out, vocab, C=parts)
++    return out
++
++
++@triton.jit
++def _logit_floor(TOP, TOP_AT, SEEDS, REQ, POS, FLOOR, VSTART, GROUP, POS_OFF):
++    """The smallest logit of this vocab shard that can still win a row (:func:`_noise_floor` on logits)."""
++    n = tl.program_id(0)
++    seed = tl.load(SEEDS + tl.load(REQ + n // GROUP)).to(tl.uint64)
++    pos = (tl.load(POS + n).to(tl.int64) + POS_OFF).to(tl.uint64)
++    v = tl.full([1], tl.load(TOP_AT + n) + VSTART, tl.int64).to(tl.uint64)
++    tl.store(FLOOR + n, tl.load(TOP + n) + tl.sum(_gumbel(seed, pos, v), 0) - 17.34)
++
++
++@triton.jit
++def _logit_argmax_part(
++    L, stride, SEEDS, REQ, POS, FLOOR, BEST, AT, V, VSTART, CH, GROUP, POS_OFF, C: tl.constexpr, BLOCK: tl.constexpr
++):
++    n = tl.program_id(0)
++    part = tl.program_id(1)
++    seed = tl.load(SEEDS + tl.load(REQ + n // GROUP)).to(tl.uint64)
++    pos = (tl.load(POS + n).to(tl.int64) + POS_OFF).to(tl.uint64)
++    floor = tl.load(FLOOR + n)
++    best = tl.full([BLOCK], float("-inf"), tl.float32)
++    best_at = tl.zeros([BLOCK], tl.int64)
++    lo = part * CH
++    for s in range(0, CH, BLOCK):
++        off = lo + s + tl.arange(0, BLOCK)
++        mask = (off < V) & (off < lo + CH)
++        l = tl.load(L + n * stride + off, mask=mask, other=float("-inf")).to(tl.float32)
++        if tl.max(l, 0) >= floor:
++            token = off.to(tl.int64) + VSTART
++            x = tl.where(mask, l + _gumbel(seed, pos, token.to(tl.uint64)), float("-inf"))
++            better = x > best
++            best = tl.where(better, x, best)
++            best_at = tl.where(better, token, best_at)
++    top = tl.max(best, 0)
++    tl.store(BEST + n * C + part, top)
++    tl.store(AT + n * C + part, tl.min(tl.where(best == top, best_at, tl.full([BLOCK], 1 << 62, tl.int64)), 0))
++
++
++@triton.jit
++def _logit_argmax_reduce(BEST, AT, OUT_BEST, OUT_AT, C: tl.constexpr):
++    n = tl.program_id(0)
++    off = tl.arange(0, C)
++    best = tl.load(BEST + n * C + off)
++    at = tl.load(AT + n * C + off)
++    top = tl.max(best, 0)
++    tl.store(OUT_BEST + n, top)
++    tl.store(OUT_AT + n, tl.min(tl.where(best == top, at, tl.full([C], 1 << 62, tl.int64)), 0))
++
++
++def noisy_shard_max(
++    logits: torch.Tensor,
++    *,
++    vocab_start: int,
++    seeds: torch.Tensor,
++    req_index: torch.Tensor,
++    positions: torch.Tensor,
++    group: int = 1,
++    pos_off: int = 0,
++    parts: int = 8,
++    block: int = 2048,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Per row, this vocab shard's ``max_v (logits[n, v] + g(seed, pos[n] + pos_off, vocab_start + v))``: ``(values fp32 [N],
++    global token ids int64 [N])``. At T = 1 the argmax of these pairs over the shards is :func:`noisy_argmax` of the softmax,
++    since ``log p`` and the logit differ by one constant per row, so the DICE verify needs no gathered logits."""
++    n, vocab = logits.shape
++    device = logits.device
++    ch = triton.cdiv(triton.cdiv(vocab, parts), block) * block
++    best = torch.empty((n, parts), dtype=torch.float32, device=device)
++    at = torch.empty((n, parts), dtype=torch.int64, device=device)
++    out_best = torch.empty(n, dtype=torch.float32, device=device)
++    out_at = torch.empty(n, dtype=torch.int64, device=device)
++    top, top_at = logits.max(dim=-1)
++    top = top.float()
++    floor = torch.empty(n, dtype=torch.float32, device=device)
++    _logit_floor[(n,)](top, top_at, seeds, req_index, positions, floor, vocab_start, group, pos_off)
++    _logit_argmax_part[(n, parts)](
++        logits,
++        logits.stride(0),
++        seeds,
++        req_index,
++        positions,
++        floor,
++        best,
++        at,
++        vocab,
++        vocab_start,
++        ch,
++        group,
++        pos_off,
++        C=parts,
++        BLOCK=block,
++        num_warps=8,
++    )
++    _logit_argmax_reduce[(n,)](best, at, out_best, out_at, C=parts)
++    return out_best, out_at
+diff --git a/eagle_harness/sglang/dice.py b/eagle_harness/sglang/dice.py
+new file mode 100644
+index 0000000..8404df3
+--- /dev/null
++++ b/eagle_harness/sglang/dice.py
+@@ -0,0 +1,305 @@
++# DICE for the EAGLE-4 SGLang tree.
++"""DICE tree for temperature-1 requests, on when ``$EAGLE_DICE`` is set.
++
++The target's token at index ``i`` is ``argmax_v(log p(v) + g(seed, i, v))``, a function of the target and the request's
++seed. The draft reads the same ``g``:
++
++- the children of a row rank by ``l + b T g`` at their index;
++- the node scores are the softmax of ``(l + b T g) / s`` over the row's candidates. They choose the branches that are
++  expanded and verified, and the cost model's stops read them.
++
++``$EAGLE_DICE`` is comma-separated ``key=value`` with the keys ``b`` and ``s`` (default 1). With the parameters
++``(alpha, sigma)`` of the score ``softmax((alpha d + T g) / sigma)``, ``b = 1 / alpha`` and ``s = sigma / alpha``.
++
++The verify takes the noisy argmax of every rank's vocab shard and reduces the ranks' best pairs. A round with top-k,
++top-p or min-p takes the noisy argmax of sglang's filtered target probabilities.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import zlib
++from dataclasses import dataclass
++from typing import Optional
++
++import torch
++
++from eagle_harness.kernels.dice import dice_children, noisy_argmax, noisy_shard_max
++
++logger = logging.getLogger(__name__)
++
++
++@dataclass(frozen=True)
++class DiceSpec:
++    b: float = 1.0
++    score_scale: float = 1.0
++
++
++def dice_spec() -> Optional[DiceSpec]:
++    """``$EAGLE_DICE`` parsed, or None when unset. An unknown key raises."""
++    text = os.environ.get("EAGLE_DICE", "")
++    if not text:
++        return None
++    values = dict(item.split("=", 1) for item in text.split(","))
++    unknown = set(values) - {"b", "s"}
++    if unknown:
++        raise ValueError(f"$EAGLE_DICE: unknown keys {sorted(unknown)}")
++    return DiceSpec(b=float(values.get("b", "1")), score_scale=float(values.get("s", "1")))
++
++
++class _Seeds:
++    """One per process: int64 seed per request slot, written when a request is admitted, read inside the graphs."""
++
++    table: Optional[torch.Tensor] = None
++
++    @classmethod
++    def ensure(cls, slots: int, device) -> torch.Tensor:
++        if cls.table is None or cls.table.shape[0] < slots:
++            table = torch.zeros(max(slots, 1 << 14), dtype=torch.int64, device=device)
++            if cls.table is not None:
++                table[: cls.table.shape[0]] = cls.table
++            cls.table = table
++        return cls.table
++
++
++def request_seed(req) -> int:
++    """The request's ``sampling_seed``, else a hash of its rid (the same on every TP rank)."""
++    seed = getattr(req.sampling_params, "sampling_seed", None)
++    return int(seed) if seed is not None else zlib.crc32(str(req.rid).encode()) * 2654435761 % (1 << 62)
++
++
++class DiceTree:
++    """The interface of :class:`SampledTree`, with the children ranked and scored by DICE."""
++
++    dice = True
++    fixed_depth = False  # the cost model's stops read this round's scores
++
++    def __init__(self, tree, *, req_index, seq_lens, rows: int, spec: DiceSpec):
++        self.tree = tree
++        self.spec = spec
++        device = tree.tokens.device
++        self.req_index = req_index
++        self.seq_lens = seq_lens
++        self.seeds = _Seeds.ensure(rows, device)
++        depths = tree.shape.max_depth
++        self.bt = torch.tensor([spec.b] * depths, dtype=torch.float32, device=device)  # l + b T g, T = 1
++        self.score_scale = torch.tensor([spec.score_scale] * depths, dtype=torch.float32, device=device)
++        self.accept_lens: Optional[torch.Tensor] = None
++        self.root_valid = torch.ones(rows, dtype=torch.bool, device=device)  # every root is valid
++        _Verify.tree = self
++        self.active = False
++        logger.info("eagle-harness: DICE tree on: %s", spec)
++
++    def bind_extend(self, accept_lens: torch.Tensor) -> None:
++        """The draft extend's accept lengths: its roots' children sit that far past the lagging ``seq_lens``."""
++        self.accept_lens = accept_lens
++
++    def draw(self, model, hidden, bs, step):
++        """The row's children under the noise of their index, in one launch."""
++        k = self.tree.shape.top_k
++        candidates = model.proposal_candidates(hidden)
++        return dice_children(
++            candidates.logits,
++            candidates.token_ids,
++            k,
++            seeds=self.seeds,
++            req_index=self.req_index[:bs],
++            seq_lens=self.seq_lens[:bs],
++            accept_lens=self.accept_lens[:bs] if step == 0 else None,
++            bt=self.bt,
++            step=step,
++            rows_per_req=1 if step == 0 else k,
++            score_scale=self.score_scale,
++        )
++
++    def invalidate(self, req_pool_indices: torch.Tensor) -> None:
++        """No stored proposals to invalidate."""
++
++    def sample(self, verify_input, target_probs, uniforms, final_uniforms):
++        """A round with top-k, top-p or min-p: every node's token from the filtered target probabilities, then the
++        greedy walk (a node is accepted when it is its parent's token)."""
++        from sglang.srt.speculative.eagle_utils import verify_tree_greedy_func
++
++        bs, width, vocab = target_probs.shape
++        device = target_probs.device
++        target_predict = noisy_argmax(
++            target_probs.reshape(bs * width, vocab),
++            seeds=self.seeds,
++            req_index=self.req_index[:bs],
++            positions=verify_input.positions,
++            group=width,
++            pos_off=1,
++        ).reshape(bs, width)
++        predict = torch.zeros(bs * width, dtype=torch.int32, device=device)
++        accept_index = torch.full((bs, verify_input.max_tree_depth), -1, dtype=torch.int32, device=device)
++        accepted = torch.empty((bs,), dtype=torch.int32, device=device)
++        predict, accept_index, accepted = verify_tree_greedy_func(
++            predicts=predict,
++            accept_index=accept_index,
++            accept_token_num=accepted,
++            candidates=verify_input.draft_token.reshape(bs, width),
++            retrieve_index=verify_input.retrieve_index,
++            retrieve_next_token=verify_input.retrieve_next_token,
++            retrieve_next_sibling=verify_input.retrieve_next_sibling,
++            target_predict=target_predict,
++            topk=verify_input.tree_topk,
++        )
++        return predict, accepted + 1, accept_index
++
++
++def make_tree(tree, *, req_index, seq_lens, rows: int):
++    """The DICE tree when ``$EAGLE_DICE`` is set, else None (the caller builds :class:`SampledTree`)."""
++    spec = dice_spec()
++    if spec is None:
++        return None
++    return DiceTree(tree, req_index=req_index, seq_lens=seq_lens, rows=rows, spec=spec)
++
++
++class _Verify:
++    """One per process. A captured argmax graph bakes the seed table, the staged request slot and the forward's
++    position buffer into its noise."""
++
++    tree: Optional[DiceTree] = None
++    positions: Optional[torch.Tensor] = None
++    width: int = 1
++
++
++def _install_verify() -> None:
++    """The target's greedy tokens carry the noise, and the fused accept step takes a sampled round. A round the DICE
++    tree does not serve keeps sglang's logits path: see ``EagleHarnessWorker._verify``."""
++    from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor, LoRABatchLayout, get_forward
++    from sglang.srt.speculative import eagle_worker_common as common
++
++    from_forward_batch = LogitsMetadata.from_forward_batch.__func__
++
++    def stash_positions(cls, forward_batch):
++        spec = forward_batch.spec_info
++        if spec is not None and spec.greedy_tokens_only:
++            _Verify.positions = forward_batch.positions
++            _Verify.width = spec.draft_token_num
++        return from_forward_batch(cls, forward_batch)
++
++    LogitsMetadata.from_forward_batch = classmethod(stash_positions)
++
++    def noisy_greedy_tokens(self, hidden_states, lm_head):
++        tree, shard = _Verify.tree, getattr(lm_head, "shard_indices", None)
++        if (
++            tree is None
++            or shard is None
++            or self.do_tensor_parallel_all_gather_dp_attn
++            or self.use_attn_tp_group
++            or self.final_logit_softcapping
++        ):
++            raise ValueError("$EAGLE_DICE: the target's logits are not a plain vocab-parallel split")
++        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
++            logits = self._compute_lm_head(hidden_states, lm_head)
++        if self.logit_scale is not None:
++            logits.mul_(self.logit_scale)
++        rows, width = logits.shape[0], _Verify.width
++        values, ids = noisy_shard_max(
++            logits[:, : shard.num_org_elements],
++            vocab_start=shard.org_vocab_start_index,
++            seeds=tree.seeds,
++            req_index=tree.req_index[: rows // width],
++            positions=_Verify.positions[:rows],
++            group=width,
++            pos_off=1,
++        )
++        if not self.do_tensor_parallel_all_gather:
++            return ids
++        pairs = torch.zeros(rows, 4, dtype=torch.int32, device=ids.device)
++        pairs[:, 0] = values.view(torch.int32)
++        pairs[:, 1] = ids.to(torch.int32)
++        gathered = self._greedy_tokens_gatherer(pairs.view(torch.bfloat16))
++        gathered = gathered.view(torch.int32).view(rows, -1, 4)
++        best = gathered[:, :, 0].view(torch.float32).argmax(dim=-1, keepdim=True)
++        return gathered[:, :, 1].gather(1, best).squeeze(1).long()
++
++    LogitsProcessor._get_greedy_tokens = noisy_greedy_tokens
++
++    def as_greedy(check):
++        def checked(batch, *args):
++            sampling = batch.sampling_info
++            saved, sampling.is_all_greedy = sampling.is_all_greedy, True
++            try:
++                check(batch, *args)
++            finally:
++                sampling.is_all_greedy = saved
++
++        return checked
++
++    common._check_accept_step_batch = as_greedy(common._check_accept_step_batch)  # the fused accept step
++
++
++def install_sampler() -> None:
++    """Admit requests' seeds and draw the first token after a prefill from the same noise, so a seed fixes the output."""
++    from sglang.srt.layers import sampler as sampler_module
++    from sglang.srt.managers.schedule_batch import ScheduleBatch
++    from sglang.srt.model_executor.model_runner import ModelRunner
++
++    _install_verify()
++
++    prepare_for_extend = ScheduleBatch.prepare_for_extend
++
++    def admit(self):
++        out = prepare_for_extend(self)
++        slots = getattr(self, "req_pool_indices", None)
++        if slots is not None and slots.numel() == len(self.reqs) and len(self.reqs):
++            table = _Seeds.ensure(int(slots.max()) + 1, slots.device)
++            values = torch.tensor([request_seed(r) for r in self.reqs], dtype=torch.int64, device=slots.device)
++            table[slots.to(torch.int64)] = values
++        return out
++
++    ScheduleBatch.prepare_for_extend = admit
++
++    sample = ModelRunner.sample
++
++    def sample_with_slots(self, logits_output, forward_batch):
++        # The prefill's token is drawn from the noise; decode rounds without speculation keep the engine's sampler.
++        on_noise = not forward_batch.forward_mode.is_decode()
++        self.sampler._dice_slots = forward_batch.req_pool_indices if on_noise else None
++        return sample(self, logits_output, forward_batch)
++
++    ModelRunner.sample = sample_with_slots
++
++    forward = sampler_module.Sampler.forward
++
++    def dice_forward(
++        self, logits_output, sampling_info, return_logprob, top_logprobs_nums, token_ids_logprobs, positions, **kwargs
++    ):
++        slots = getattr(self, "_dice_slots", None)
++        if (
++            slots is None
++            or slots.shape[0] != logits_output.next_token_logits.shape[0]
++            or return_logprob
++            or sampling_info.is_all_greedy
++            or sampling_info.grammars
++            or _Seeds.table is None
++        ):
++            return forward(
++                self, logits_output, sampling_info, return_logprob, top_logprobs_nums, token_ids_logprobs, positions, **kwargs
++            )
++        import torch.distributed as dist
++
++        from flashinfer.sampling import top_k_renorm_probs as top_k_renorm_prob
++        from flashinfer.sampling import top_p_renorm_probs as top_p_renorm_prob
++        from sglang.kernels.ops.sampling import softmax
++        from sglang.srt.speculative.eagle_utils import _filter_verify_target_probs
++
++        probs = softmax(logits_output.next_token_logits, temperatures=sampling_info.temperatures)
++        probs = _filter_verify_target_probs(
++            probs, sampling_info, 1, top_k_renorm_prob=top_k_renorm_prob, top_p_renorm_prob=top_p_renorm_prob
++        )
++        tokens = noisy_argmax(
++            probs,
++            seeds=_Seeds.table,
++            req_index=slots.to(torch.int64),
++            positions=positions.to(torch.int64),
++            pos_off=1,
++        ).to(torch.int32)
++        if dist.get_world_size(self.tp_sync_group) > 1:  # every rank takes the same token
++            dist.all_reduce(tokens, op=dist.ReduceOp.MIN, group=self.tp_sync_group)
++        return tokens
++
++    sampler_module.Sampler.forward = dice_forward
+diff --git a/eagle_harness/sglang/draft_extend.py b/eagle_harness/sglang/draft_extend.py
+index fde3242..d6ba290 100644
+--- a/eagle_harness/sglang/draft_extend.py
++++ b/eagle_harness/sglang/draft_extend.py
+@@ -71,6 +71,8 @@ class DraftExtend:
+         self.tokens = torch.zeros(max_bs * width, dtype=i64, device=device)
+         self.input_hidden = torch.zeros(max_bs * width, input_hidden_size, dtype=draft_runner.dtype, device=device)
+         self.accept_lens = torch.ones(max_bs, dtype=i64, device=device)
++        if hasattr(steps.sampled, "bind_extend"):
++            steps.sampled.bind_extend(self.accept_lens)
+         self.slots = torch.zeros(max_bs * width, dtype=i64, device=device)
+         self.positions = torch.zeros(max_bs * width, dtype=i64, device=device)
+         self.last = torch.zeros(max_bs, dtype=i64, device=device)  # each request's row of its last accepted token
+diff --git a/eagle_harness/sglang/draft_steps.py b/eagle_harness/sglang/draft_steps.py
+index f969305..60bdc5a 100644
+--- a/eagle_harness/sglang/draft_steps.py
++++ b/eagle_harness/sglang/draft_steps.py
+@@ -116,11 +116,13 @@ class DraftSteps:
+         self._graphs: Dict[Tuple[int, int], torch.cuda.CUDAGraph] = {}
+         self.sampled = None
+         if sampled_seed is not None and hasattr(self.model, "proposal_candidates"):
++            from eagle_harness.sglang.dice import make_tree
+             from eagle_harness.sglang.sampled_tree import SampledTree
+ 
+-            self.sampled = SampledTree(
+-                tree, self.model.num_candidates, sampled_seed, req_index=self.req_pool_indices, rows=self.req_to_token.shape[0]
+-            )
++            rows = self.req_to_token.shape[0]
++            self.sampled = make_tree(
++                tree, req_index=self.req_pool_indices, seq_lens=self.seq_lens, rows=rows
++            ) or SampledTree(tree, self.model.num_candidates, sampled_seed, req_index=self.req_pool_indices, rows=rows)
+         self._sampled_graphs: Dict[Tuple[int, int], torch.cuda.CUDAGraph] = {}
+ 
+     @property
+diff --git a/eagle_harness/sglang/drafter.py b/eagle_harness/sglang/drafter.py
+index 0531a6a..ed5b470 100644
+--- a/eagle_harness/sglang/drafter.py
++++ b/eagle_harness/sglang/drafter.py
+@@ -442,7 +442,7 @@ class DynamicDrafter:
+             self._verify_scores.launch(scores)
+             self._have_lagged = True
+             sampled = getattr(self.steps, "sampled", None)
+-            if sampled is not None and sampled.active:
++            if sampled is not None and sampled.active and sampled.fixed_depth:
+                 # No history: use the allowed budget, never inspect this round's draws to decide whether to verify them.
+                 width = fit_width(verify_count, widths, nodes + 1)
+             else:
+@@ -545,7 +545,7 @@ class DynamicDrafter:
+         def run() -> int:
+             depth = 0
+             limit = self.steps.max_step
+-            if getattr(self.steps, "sampled", None) is not None and self.steps.sampled.active:
++            if getattr(self.steps, "sampled", None) is not None and self.steps.sampled.active and self.steps.sampled.fixed_depth:
+                 limit = self._sampled_depth - 1
+             while depth < limit:
+                 kind = policy.width_step(depth)
+@@ -562,7 +562,7 @@ class DynamicDrafter:
+     def _grow(self, bs: int, depth: int, row: Optional[DraftCostRow], past: int, policy) -> int:
+         """Decide at ``depth`` (its step already queued), then step and decide until the policy
+         stops; returns the tree's depth levels."""
+-        if getattr(self.steps, "sampled", None) is not None and self.steps.sampled.active:
++        if getattr(self.steps, "sampled", None) is not None and self.steps.sampled.active and self.steps.sampled.fixed_depth:
+             planned = self._sampled_depth
+             next_depth = None
+             while True:
+diff --git a/eagle_harness/sglang/plugin.py b/eagle_harness/sglang/plugin.py
+index 92e98e3..f32f70c 100644
+--- a/eagle_harness/sglang/plugin.py
++++ b/eagle_harness/sglang/plugin.py
+@@ -37,6 +37,7 @@ def register() -> bool:
+     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+ 
+     from eagle_harness.sglang.algorithm import ALGORITHM_NAME, EagleHarnessSpecAlgo
++    from eagle_harness.sglang.dice import dice_spec, install_sampler
+ 
+     try:
+         SpeculativeAlgorithm.from_string(ALGORITHM_NAME)
+@@ -44,6 +45,9 @@ def register() -> bool:
+     except ValueError:
+         pass
+ 
++    if dice_spec() is not None:
++        install_sampler()
++
+     if DRAFT_ARCHITECTURE not in ModelRegistry.get_supported_archs():
+         ModelRegistry.register(MODEL_PACKAGE, strict=True)
+ 
+diff --git a/eagle_harness/sglang/sampled_tree.py b/eagle_harness/sglang/sampled_tree.py
+index 78547b9..ac40257 100644
+--- a/eagle_harness/sglang/sampled_tree.py
++++ b/eagle_harness/sglang/sampled_tree.py
+@@ -20,6 +20,8 @@ class SampledTree:
+     per draft step records q and draws the children.
+     """
+ 
++    fixed_depth = True  # drafted to the planned depth, verified at the allowed width
++
+     def __init__(self, tree, candidates: int, seed: int = 0, *, req_index=None, rows: int = 0):
+         self.tree = tree
+         shape = tree.shape
+diff --git a/eagle_harness/sglang/verify_step.py b/eagle_harness/sglang/verify_step.py
+index eb68a0b..312e1b4 100644
+--- a/eagle_harness/sglang/verify_step.py
++++ b/eagle_harness/sglang/verify_step.py
+@@ -41,12 +41,13 @@ if TYPE_CHECKING:
+ logger = logging.getLogger(__name__)
+ 
+ # Captured tails at most; a key past it runs eagerly (a guard against inputs that are not static).
+-MAX_TAIL_GRAPHS = 256
++MAX_TAIL_GRAPHS = 1024
+ 
+ 
+-def fused_accept_supported(batch: "ScheduleBatch", topk: int, kv_pool: Any) -> bool:
++def fused_accept_supported(batch: "ScheduleBatch", topk: int, kv_pool: Any, noisy_greedy: bool = False) -> bool:
+     """Whether the fused accept tail serves this round: one greedy request of a tree (``topk > 1``) without
+-    grammar, logprobs, penalties or logit bias."""
++    grammar, logprobs, penalties or logit bias. ``noisy_greedy``: the target's tokens carry the sampling noise
++    (DICE), so a sampled request counts as greedy here."""
+     sampling = batch.sampling_info
+     return (
+         topk > 1
+@@ -54,7 +55,7 @@ def fused_accept_supported(batch: "ScheduleBatch", topk: int, kv_pool: Any) -> b
+         and not batch.forward_mode.is_idle()
+         and not batch.has_grammar
+         and not batch.return_logprob
+-        and sampling.is_all_greedy
++        and (sampling.is_all_greedy or noisy_greedy)
+         and sampling.acc_additive_penalties is None
+         and sampling.acc_scaling_penalties is None
+         and sampling.logit_bias is None
+diff --git a/eagle_harness/sglang/worker.py b/eagle_harness/sglang/worker.py
+index 44da252..5af3381 100644
+--- a/eagle_harness/sglang/worker.py
++++ b/eagle_harness/sglang/worker.py
+@@ -614,7 +614,18 @@ class EagleHarnessWorker(EAGLEWorkerV2):
+         Returns the result and whether the draft extend's input is staged.
+         """
+         accept_step = None
+-        if fused_accept_supported(batch, self.topk, self.token_to_kv_pool_allocator.get_kvcache()):
++        sampled = _sampled_tree(self)
++        # DICE: the argmax graphs carry the noise and serve its own rounds. A round with top-k, top-p or min-p takes
++        # the noisy argmax of sglang's filtered target probabilities.
++        dice = sampled is not None and getattr(sampled, "dice", False)
++        noisy = dice
++        if noisy and sampled.active:
++            info = batch.sampling_info
++            if info.need_top_k_sampling or info.need_min_p_sampling or info.need_top_p_sampling:
++                noisy = False
++        if (not noisy or sampled.active) and fused_accept_supported(
++            batch, self.topk, self.token_to_kv_pool_allocator.get_kvcache(), noisy_greedy=noisy
++        ):
+             if isinstance(batch.spec_info, HarnessVerifyInput):
+                 batch.spec_info.greedy_tokens_only = True
+             steps = self._draft_worker.steps  # the batch's lengths and rows, staged in static buffers
+@@ -626,9 +637,8 @@ class EagleHarnessWorker(EAGLEWorkerV2):
+                 staged=(steps.seq_lens[:1], steps.req_pool_indices[:1]),
+                 extend=self._draft_worker.extend,
+             )
+-        sampled = _sampled_tree(self)
+         hook = {}  # never passed to an engine without the hook (sampled is None there)
+-        if sampled is not None and sampled.active and width > 1:
++        if accept_step is None and sampled is not None and sampled.active and (width > 1 or dice):
+             hook["sampling_step"] = partial(sampled.sample, batch.spec_info)
+         result = run_eagle_verify(
+             batch,
